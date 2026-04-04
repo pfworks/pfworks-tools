@@ -75,6 +75,15 @@ cleanup() {
         ip link del $VETH_HOST 2>/dev/null
         print_info "Removed VETH pair: $VETH_HOST"
     fi
+    # Remove our lease entries from the lease file
+    if [ -f "$LEASE_FILE" ]; then
+        awk -v iface="$VETH_GUEST" '
+            /^lease \{/{block=$0; skip=0; next}
+            block && /interface "'iface'"/{skip=1}
+            block{block=block"\n"$0; if(/^\}/){if(!skip) print block; block=""; skip=0} next}
+            {print}
+        ' "$LEASE_FILE" > "${LEASE_FILE}.tmp" && mv "${LEASE_FILE}.tmp" "$LEASE_FILE" 2>/dev/null
+    fi
     print_success "Cleanup completed"
 }
 trap cleanup EXIT
@@ -147,7 +156,7 @@ fi
 print_info "Attempting DHCP request in namespace (timeout: 30 seconds)"
 echo "DHCP client output:"
 echo "===================="
-timeout 30 ip netns exec $NAMESPACE dhclient -v -1 $VETH_GUEST 2>&1
+timeout 30 ip netns exec $NAMESPACE dhclient -v -1 $VETH_GUEST 2>&1 | grep -v -E "LLMNR|MulticastDNS|Failed to set .* configuration"
 
 echo
 print_header "Results Analysis"
@@ -280,8 +289,10 @@ draw_top() {
     fi
     move_to 1 1
     clear_line
+    printf '\033[0m\033[7m'
+    printf " DHCP Transaction  │ MAC: %s  Bridge: %s%s" "$MAC_ADDRESS" "$BRIDGE_NAME" "$scroll_info"
+    printf '%*s' $(( TERM_COLS - ${#MAC_ADDRESS} - ${#BRIDGE_NAME} - ${#scroll_info} - 38 )) ''
     printf '\033[0m'
-    printf "${C_BOLD}${C_BLUE} DHCP Transaction${C_NC}  │ MAC: %s  Bridge: %s%s" "$MAC_ADDRESS" "$BRIDGE_NAME" "$scroll_info"
 
     for (( i=0; i<max_lines; i++ )); do
         local idx=$(( start + i ))
@@ -346,6 +357,15 @@ cleanup() {
     fi
     if ip link show "$VETH_HOST" &>/dev/null; then
         ip link del "$VETH_HOST" 2>/dev/null
+    fi
+    # Remove our lease entries from the lease file
+    if [ -f "$LEASE_FILE" ]; then
+        awk -v iface="$VETH_GUEST" '
+            /^lease \{/{block=$0; skip=0; next}
+            block && /interface "'iface'"/{skip=1}
+            block{block=block"\n"$0; if(/^\}/){if(!skip) print block; block=""; skip=0} next}
+            {print}
+        ' "$LEASE_FILE" > "${LEASE_FILE}.tmp" && mv "${LEASE_FILE}.tmp" "$LEASE_FILE" 2>/dev/null
     fi
     tput cnorm 2>/dev/null
     stty echo 2>/dev/null
@@ -424,7 +444,7 @@ log_top "${C_BOLD}Starting DHCP (timeout 30s)...${C_NC}"
 
 while IFS= read -r line; do
     log_top "  ${line}"
-done < <(timeout 30 ip netns exec "$NAMESPACE" dhclient -v -1 "$VETH_GUEST" 2>&1)
+done < <(timeout 30 ip netns exec "$NAMESPACE" dhclient -v -1 "$VETH_GUEST" 2>&1 | grep -v -E "LLMNR|MulticastDNS|Failed to set .* configuration")
 
 # Gather results
 IP_ASSIGNED=$(ip netns exec "$NAMESPACE" ip addr show "$VETH_GUEST" 2>/dev/null | grep "inet " | awk '{print $2}' | cut -d'/' -f1)
