@@ -281,17 +281,22 @@ draw_top() {
         start=$TOP_SCROLL
     fi
 
-    local scroll_info=""
+    local scroll_info
     if (( total > max_lines )); then
         local end=$(( start + max_lines ))
         (( end > total )) && end=$total
         scroll_info=" [${start}-${end}/${total} ↑↓/j/k q]"
+    else
+        scroll_info=" [q to quit]"
     fi
     move_to 1 1
     clear_line
     printf '\033[0m\033[7m'
-    printf " DHCP Transaction  │ MAC: %s  Bridge: %s%s" "$MAC_ADDRESS" "$BRIDGE_NAME" "$scroll_info"
-    printf '%*s' $(( TERM_COLS - ${#MAC_ADDRESS} - ${#BRIDGE_NAME} - ${#scroll_info} - 38 )) ''
+    local hname; hname=$(hostname)
+    local content=" DHCP Transaction  │ Host: ${hname}  MAC: ${MAC_ADDRESS}  Bridge: ${BRIDGE_NAME}${scroll_info}"
+    printf '%s' "$content"
+    local pad=$(( TERM_COLS - ${#content} ))
+    (( pad > 0 )) && printf '%*s' "$pad" ''
     printf '\033[0m'
 
     for (( i=0; i<max_lines; i++ )); do
