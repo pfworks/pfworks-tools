@@ -82,9 +82,18 @@ func main() {
 	var ifaces []string
 
 	for _, arg := range os.Args[1:] {
-		if arg == "--test" || arg == "-t" {
+		switch arg {
+		case "--test", "-t":
 			testMode = true
-		} else {
+		case "--help", "-h":
+			fmt.Fprintf(os.Stderr, "Usage: %s [-t|--test] [-h|--help] [INTERFACE...]\n\n", os.Args[0])
+			fmt.Fprintf(os.Stderr, "Retrieve DNS nameservers via DHCP Discover on statically-configured\ninterfaces and update /etc/resolv.conf without accepting a lease.\n\n")
+			fmt.Fprintf(os.Stderr, "Options:\n")
+			fmt.Fprintf(os.Stderr, "  -t, --test    Print DHCP offer details and resolv.conf content without writing\n")
+			fmt.Fprintf(os.Stderr, "  -h, --help    Show this help message\n\n")
+			fmt.Fprintf(os.Stderr, "If no interfaces are specified, defaults to eth0.\n")
+			os.Exit(0)
+		default:
 			ifaces = append(ifaces, arg)
 		}
 	}
