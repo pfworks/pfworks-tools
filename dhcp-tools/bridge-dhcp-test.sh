@@ -1,18 +1,33 @@
 #!/bin/bash
 # DHCP Testing Script for Bridge/VLAN Traffic
 # Usage: ./bridge-dhcp-test.sh [-t|--tui] <MAC_ADDRESS> <BRIDGE_NAME>
+#        ./bridge-dhcp-test.sh -p|--probe [-g <GATEWAY_IP>] [-w <SECONDS>] <BRIDGE_NAME>
+
+usage() {
+    echo "Usage: $0 [-t|--tui] <MAC_ADDRESS> <BRIDGE_NAME>"
+    echo "       $0 -p|--probe [-g <GATEWAY_IP>] [-w <SECONDS>] <BRIDGE_NAME>"
+    echo "  -t, --tui      Run in TUI mode with split-screen display"
+    echo "  -p, --probe    VLAN reachability probe. Needs no MAC and no DHCP reservation."
+    echo "                 Attaches a temporary interface with a random locally administered MAC,"
+    echo "                 listens for broadcast/multicast traffic, ARP-probes the gateway (-g),"
+    echo "                 and sends one DHCPDISCOVER (a reply is reported but not required)."
+    echo "  -g, --gateway  Gateway IP to ARP-probe in --probe mode (e.g. 172.19.34.1)"
+    echo "  -w, --wait     Seconds to listen in --probe mode (default 15)"
+}
 
 # ── Parse flags ──────────────────────────────────────────────────────
 TUI_MODE=0
+PROBE_MODE=0
+GATEWAY_IP=""
+PROBE_WAIT=15
 while [[ "${1:-}" == -* ]]; do
     case "$1" in
         -t|--tui) TUI_MODE=1; shift ;;
-        -h|--help)
-            echo "Usage: $0 [-t|--tui] <MAC_ADDRESS> <BRIDGE_NAME>"
-            echo "  -t, --tui    Run in TUI mode with split-screen display"
-            exit 0
-            ;;
-        *) echo "Unknown option: $1"; exit 1 ;;
+        -p|--probe) PROBE_MODE=1; shift ;;
+        -g|--gateway) GATEWAY_IP="${2:-}"; shift 2 ;;
+        -w|--wait) PROBE_WAIT="${2:-}"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1"; usage; exit 1 ;;
     esac
 done
 
@@ -22,19 +37,38 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-if [ $# -ne 2 ]; then
-    echo "Usage: $0 [-t|--tui] <MAC_ADDRESS> <BRIDGE_NAME>"
-    echo "Example: $0 00:18:3e:42:0c:1e br314"
-    echo "Example: $0 -t 00:18:3e:42:0c:1e br314"
-    exit 1
-fi
+if (( PROBE_MODE )); then
+    if (( TUI_MODE )); then echo "--probe and --tui can't be combined"; exit 1; fi
+    if [ $# -ne 1 ]; then
+        usage
+        echo "Example: $0 -p -g 172.19.34.1 br334"
+        exit 1
+    fi
+    BRIDGE_NAME="$1"
+    if [ -n "$GATEWAY_IP" ] && ! [[ $GATEWAY_IP =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        echo "Invalid gateway IP: $GATEWAY_IP"; exit 1
+    fi
+    if ! [[ $PROBE_WAIT =~ ^[0-9]+$ ]] || (( PROBE_WAIT < 3 )); then
+        echo "Invalid wait (seconds, >= 3): $PROBE_WAIT"; exit 1
+    fi
+    # Random locally administered unicast MAC (02:xx:...): never collides with a real NIC
+    MAC_ADDRESS=$(printf '02:%02x:%02x:%02x:%02x:%02x' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
+else
+    if [ $# -ne 2 ]; then
+        usage
+        echo "Example: $0 00:18:3e:42:0c:1e br314"
+        echo "Example: $0 -t 00:18:3e:42:0c:1e br314"
+        echo "Example: $0 -p -g 172.19.34.1 br334"
+        exit 1
+    fi
 
-MAC_ADDRESS="$1"
-BRIDGE_NAME="$2"
+    MAC_ADDRESS="$1"
+    BRIDGE_NAME="$2"
 
-if ! [[ $MAC_ADDRESS =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]]; then
-    echo "Invalid MAC address format. Use format: 00:18:3e:42:0c:1e"
-    exit 1
+    if ! [[ $MAC_ADDRESS =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]]; then
+        echo "Invalid MAC address format. Use format: 00:18:3e:42:0c:1e"
+        exit 1
+    fi
 fi
 
 # ── Unique names ─────────────────────────────────────────────────────
@@ -51,6 +85,110 @@ C_YELLOW=$'\e[33m'
 C_BLUE=$'\e[34m'
 C_BOLD=$'\e[1m'
 C_NC=$'\e[0m'
+
+# ══════════════════════════════════════════════════════════════════════
+# PROBE MODE (no MAC reservation or DNS entry needed)
+# ══════════════════════════════════════════════════════════════════════
+if (( PROBE_MODE )); then
+
+for tool in tcpdump arping dhclient; do
+    command -v $tool >/dev/null || { echo "Probe mode needs $tool"; exit 1; }
+done
+PROBE_DIR=$(mktemp -d /tmp/bridge-probe.XXXXXX)
+
+probe_cleanup() {
+    pkill -f "dhclient.*$VETH_GUEST" 2>/dev/null
+    if ip netns list | grep -q "$NAMESPACE"; then
+        ip netns del "$NAMESPACE" 2>/dev/null
+    fi
+    if ip link show "$VETH_HOST" &>/dev/null; then
+        ip link del "$VETH_HOST" 2>/dev/null
+    fi
+    rm -rf "$PROBE_DIR"
+}
+trap probe_cleanup EXIT
+
+echo "${C_BLUE}=== VLAN probe on $BRIDGE_NAME ===${C_NC}"
+echo "Probe MAC: $MAC_ADDRESS (random, locally administered)  Listen: ${PROBE_WAIT}s  Gateway: ${GATEWAY_IP:-not given}"
+
+if ! ip link show "$BRIDGE_NAME" &>/dev/null; then
+    echo "${C_RED}FAIL: bridge $BRIDGE_NAME does not exist${C_NC}"; exit 1
+fi
+BRIDGE_STATE=$(ip link show "$BRIDGE_NAME" | grep -o "state [A-Z]*" | cut -d' ' -f2)
+if [ "$BRIDGE_STATE" != "UP" ]; then
+    echo "${C_RED}FAIL: bridge $BRIDGE_NAME is not UP (state: $BRIDGE_STATE)${C_NC}"; exit 1
+fi
+MEMBERS=$(bridge link show 2>/dev/null | awk -v b="$BRIDGE_NAME" '$0 ~ "master "b" " {sub(":","",$2); sub("@.*","",$2); print $2}' | grep -v '^vnet' | tr '\n' ' ')
+echo "Bridge is UP; uplink member(s): ${MEMBERS:-none}"
+
+ip netns add "$NAMESPACE" || { echo "Failed to create namespace"; exit 1; }
+ip link add "$VETH_HOST" type veth peer name "$VETH_GUEST" || { echo "Failed to create veth"; exit 1; }
+ip link set "$VETH_HOST" up
+ip link set "$VETH_HOST" master "$BRIDGE_NAME"
+ip link set "$VETH_GUEST" netns "$NAMESPACE"
+ip netns exec "$NAMESPACE" ip link set dev "$VETH_GUEST" address "$MAC_ADDRESS"
+ip netns exec "$NAMESPACE" ip link set "$VETH_GUEST" up
+ip netns exec "$NAMESPACE" ip link set lo up
+sleep 2   # let the bridge port reach forwarding
+
+# 1. Listen for traffic that isn't ours
+ip netns exec "$NAMESPACE" timeout "$PROBE_WAIT" tcpdump -nn -e -l -i "$VETH_GUEST" \
+    "not ether src $MAC_ADDRESS" > "$PROBE_DIR/frames.txt" 2>/dev/null &
+TCPDUMP_PID=$!
+sleep 1
+
+# 2. ARP probe the gateway (sender IP 0.0.0.0, like duplicate address detection)
+ARP_REPLIES=0
+if [ -n "$GATEWAY_IP" ]; then
+    ARP_OUT=$(ip netns exec "$NAMESPACE" arping -D -c 3 -w 5 -I "$VETH_GUEST" "$GATEWAY_IP" 2>&1)
+    ARP_REPLIES=$(echo "$ARP_OUT" | grep -oE 'Received [0-9]+ response' | grep -oE '[0-9]+' | head -1)
+    ARP_REPLIES=${ARP_REPLIES:-0}
+    GATEWAY_MAC=$(echo "$ARP_OUT" | grep -oE '\[([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\]' | head -1 | tr -d '[]')
+fi
+
+# 3. One DHCPDISCOVER; a reply is a bonus (no reservation exists for this random MAC)
+ip netns exec "$NAMESPACE" timeout 8 dhclient -v -1 -lf "$PROBE_DIR/leases" \
+    -pf "$PROBE_DIR/dhclient.pid" "$VETH_GUEST" > "$PROBE_DIR/dhclient.txt" 2>&1
+
+wait $TCPDUMP_PID 2>/dev/null
+
+FRAMES=$(grep -c . "$PROBE_DIR/frames.txt")
+BCAST=$(grep -c -E '> (ff:ff:ff:ff:ff:ff|01:00:5e|33:33)' "$PROBE_DIR/frames.txt")
+ARPS=$(grep -c -E 'ARP|ethertype ARP' "$PROBE_DIR/frames.txt")
+DHCP_REPLY=$(grep -oE 'DHCP(OFFER|ACK|NAK)[^(]*' "$PROBE_DIR/dhclient.txt" | head -1)
+SRC_MACS=$(awk '{print $2}' "$PROBE_DIR/frames.txt" | sort -u | grep -c .)
+
+echo
+echo "${C_BLUE}=== Results ===${C_NC}"
+echo "Frames received (not ours): $FRAMES  (broadcast/multicast: $BCAST, ARP: $ARPS, distinct source MACs: $SRC_MACS)"
+if [ -n "$GATEWAY_IP" ]; then
+    if (( ARP_REPLIES > 0 )); then
+        echo "${C_GREEN}Gateway $GATEWAY_IP answered ARP${GATEWAY_MAC:+ from $GATEWAY_MAC}${C_NC}"
+    else
+        echo "${C_YELLOW}Gateway $GATEWAY_IP did not answer ARP${C_NC}"
+    fi
+fi
+if [ -n "$DHCP_REPLY" ]; then
+    echo "${C_GREEN}DHCP server replied: $DHCP_REPLY${C_NC}"
+else
+    echo "No DHCP reply (expected without a reservation for the probe MAC)"
+fi
+if (( FRAMES > 0 )); then
+    echo "Sample of received frames:"
+    head -5 "$PROBE_DIR/frames.txt" | cut -c1-140 | sed 's/^/    /'
+fi
+
+echo
+if (( FRAMES > 0 || ARP_REPLIES > 0 )); then
+    echo "${C_GREEN}VLAN PROBE PASSED: $BRIDGE_NAME is receiving traffic from the VLAN${C_NC}"
+    exit 0
+else
+    echo "${C_RED}VLAN PROBE FAILED: nothing received on $BRIDGE_NAME in ${PROBE_WAIT}s${C_NC}"
+    echo "Likely: the switch port isn't trunking this VLAN to the host, or the uplink is down."
+    exit 1
+fi
+
+fi
 
 # ══════════════════════════════════════════════════════════════════════
 # CLI MODE
