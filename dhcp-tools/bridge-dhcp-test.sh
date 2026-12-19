@@ -154,13 +154,15 @@ wait $TCPDUMP_PID 2>/dev/null
 
 FRAMES=$(grep -c . "$PROBE_DIR/frames.txt")
 BCAST=$(grep -c -E '> (ff:ff:ff:ff:ff:ff|01:00:5e|33:33)' "$PROBE_DIR/frames.txt")
-ARPS=$(grep -c -E 'ARP|ethertype ARP' "$PROBE_DIR/frames.txt")
+ARPS=$(grep -c -E 'ethertype ARP' "$PROBE_DIR/frames.txt")
+IPV4=$(grep -c -E 'ethertype IPv4' "$PROBE_DIR/frames.txt")
+USABLE=$((ARPS + IPV4))
 DHCP_REPLY=$(grep -oE 'DHCP(OFFER|ACK|NAK)[^(]*' "$PROBE_DIR/dhclient.txt" | head -1)
 SRC_MACS=$(awk '{print $2}' "$PROBE_DIR/frames.txt" | sort -u | grep -c .)
 
 echo
 echo "${C_BLUE}=== Results ===${C_NC}"
-echo "Frames received (not ours): $FRAMES  (broadcast/multicast: $BCAST, ARP: $ARPS, distinct source MACs: $SRC_MACS)"
+echo "Frames received (not ours): $FRAMES  (ARP: $ARPS, IPv4: $IPV4, broadcast/multicast: $BCAST, distinct source MACs: $SRC_MACS)"
 if [ -n "$GATEWAY_IP" ]; then
     if (( ARP_REPLIES > 0 )); then
         echo "${C_GREEN}Gateway $GATEWAY_IP answered ARP${GATEWAY_MAC:+ from $GATEWAY_MAC}${C_NC}"
@@ -179,13 +181,35 @@ if (( FRAMES > 0 )); then
 fi
 
 echo
-if (( FRAMES > 0 || ARP_REPLIES > 0 )); then
-    echo "${C_GREEN}VLAN PROBE PASSED: $BRIDGE_NAME is receiving traffic from the VLAN${C_NC}"
-    exit 0
+# With a gateway: it must answer ARP. Traffic alone isn't enough, because a trunk can carry
+# the VLAN tag without the expected network (seen: only VRRP/unknown-type frames, no gateway).
+# Without a gateway: ARP or IPv4 frames must arrive (other frame types don't count).
+if [ -n "$GATEWAY_IP" ]; then
+    if (( ARP_REPLIES > 0 )); then
+        echo "${C_GREEN}VLAN PROBE PASSED: gateway $GATEWAY_IP is reachable on $BRIDGE_NAME${C_NC}"
+        exit 0
+    elif (( FRAMES > 0 )); then
+        echo "${C_RED}VLAN PROBE FAILED: $BRIDGE_NAME receives traffic ($USABLE ARP/IPv4 frames), but gateway $GATEWAY_IP did not answer${C_NC}"
+        echo "Likely: this host's VLAN isn't the expected network (wrong site or subnet), or the gateway IP is wrong."
+        exit 1
+    else
+        echo "${C_RED}VLAN PROBE FAILED: nothing received on $BRIDGE_NAME in ${PROBE_WAIT}s${C_NC}"
+        echo "Likely: the switch port isn't trunking this VLAN to the host, or the uplink is down."
+        exit 1
+    fi
 else
-    echo "${C_RED}VLAN PROBE FAILED: nothing received on $BRIDGE_NAME in ${PROBE_WAIT}s${C_NC}"
-    echo "Likely: the switch port isn't trunking this VLAN to the host, or the uplink is down."
-    exit 1
+    if (( USABLE > 0 )); then
+        echo "${C_GREEN}VLAN PROBE PASSED: $BRIDGE_NAME is receiving ARP/IPv4 traffic (add -g <gateway> to also check the gateway)${C_NC}"
+        exit 0
+    elif (( FRAMES > 0 )); then
+        echo "${C_RED}VLAN PROBE FAILED: $BRIDGE_NAME receives $FRAMES frames, but no ARP or IPv4${C_NC}"
+        echo "Likely: only keepalive/unknown-type frames reach this host; the VLAN's network isn't here."
+        exit 1
+    else
+        echo "${C_RED}VLAN PROBE FAILED: nothing received on $BRIDGE_NAME in ${PROBE_WAIT}s${C_NC}"
+        echo "Likely: the switch port isn't trunking this VLAN to the host, or the uplink is down."
+        exit 1
+    fi
 fi
 
 fi

@@ -24,8 +24,13 @@ VLAN probe (--probe)
     2. ARP-probes the gateway with sender IP 0.0.0.0, if -g is given
     3. sends one DHCPDISCOVER and reports any reply (none is expected without
        a reservation, so it isn't required)
-  Passes when any frame arrives or the gateway answers ARP; exits 1 otherwise.
-  A failure usually means the switch port isn't trunking that VLAN to the host.
+  Pass rule:
+    with -g:    the gateway must answer ARP. Traffic alone isn't enough: a trunk can
+                carry the VLAN tag for a different network (e.g. the same VLAN number
+                at another site, with another subnet), or only keepalive frames.
+    without -g: ARP or IPv4 frames must arrive (other frame types don't count).
+  Exits 0 on pass, 1 on fail. Always give -g when you know the expected gateway.
+  Nothing received usually means the switch port isn't trunking that VLAN.
   Needs tcpdump, arping (iputils) and dhclient.
 
   Example: ./bridge-dhcp-test.sh -p -g 172.19.34.1 br334
